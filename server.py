@@ -182,6 +182,7 @@ async function load(){let me=await api('/api/admin/me');let a=document.getElemen
   if(me.need_setup)window._setup=true;return}
  S=me;let prods=await api('/api/admin/products');let ords=await api('/api/admin/orders');
  a.innerHTML=`<p>店铺：${esc(me.shop)} · <button onclick="logout()">退出登录</button></p>
+ <div class=card><h3>备份</h3><p class=muted>Render 免费档没有持久磁盘，休眠/重启/重新部署会清空商品、订单和卡密。每次上架或导入卡密后点一次下载，文件保存在你自己手机/电脑上；图片和收款码文件不在备份里，原图请另外留存。</p> <a href='/api/admin/export'><button type=button>下载备份（商品 / 卡密 / 订单 JSON）</button></a></div>
  <div class=card><h3>上架商品</h3><input id=n placeholder=商品名><input id=pr placeholder='价格（元，如 25）' type=number step=0.01>
  <input id=st placeholder='库存' type=number value=100><textarea id=d placeholder=商品描述></textarea>
  <input id=imgs type=file accept='image/*' multiple><p class=muted>图片按选择顺序为图片1、图片2……第一张是主图。先选图，再点上架。</p>
@@ -298,6 +299,19 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"ok": False, "need_setup": True})
             return self.send_json({"ok": authed(self), "shop": get_setting("shop_name"),
                                    "notice": get_setting("notice"), "wechat_qr": get_setting("wechat_qr")})
+        if u.path == "/api/admin/export":
+            if not authed(self): return self.send_json({"ok": False, "error": "请先登录卖家后台"}, 401)
+            c = db()
+            data = {"exported_at": int(time.time()),
+                    "products": [dict(r) for r in c.execute("SELECT * FROM products ORDER BY id")],
+                    "codes": [dict(r) for r in c.execute("SELECT * FROM codes ORDER BY id")],
+                    "orders": [dict(r) for r in c.execute("SELECT * FROM orders ORDER BY id")],
+                    "settings": {r["key"]: r["value"] for r in c.execute("SELECT key, value FROM settings WHERE key != 'seller_pw'")}}
+            c.close()
+            b = json.dumps(data, ensure_ascii=False, indent=2).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Disposition", "attachment; filename=mall-backup.json")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
         if u.path == "/api/admin/products" and authed(self):
             c = db(); rows = [dict(r) for r in c.execute("SELECT * FROM products ORDER BY id DESC")]; c.close()
             return self.send_json(rows)
