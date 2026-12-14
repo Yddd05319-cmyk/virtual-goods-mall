@@ -187,8 +187,16 @@ async function load(){let me=await api('/api/admin/me');let a=document.getElemen
  <input id=st placeholder='库存' type=number value=100><textarea id=d placeholder=商品描述></textarea>
  <input id=imgs type=file accept='image/*' multiple><p class=muted>图片按选择顺序为图片1、图片2……第一张是主图。先选图，再点上架。</p>
  <button onclick="addProd()">上架商品</button></div>
- <div class=card><h3>商品列表</h3>${prods.map(p=>`<p>${esc(p.name)} · ¥${(p.price_cents/100).toFixed(2)} · 库存${p.stock} · 图片${JSON.parse(p.images||'[]').length}张
- <button onclick="delProd(${p.id})">删除</button></p>`).join('')||'暂无商品'}</div>
+ <div class=card><h3>商品列表</h3>${prods.map(p=>`<div style="border-top:1px solid #eee;padding:10px 0"><p>${esc(p.name)} · ¥${(p.price_cents/100).toFixed(2)} · 库存${p.stock} · 图片${JSON.parse(p.images||'[]').length}张
+ <button onclick="document.getElementById('edit-${p.id}').style.display='block'">修改</button>
+ <button onclick="delProd(${p.id})">删除</button></p>
+ <div id="edit-${p.id}" style="display:none"><label>商品名</label><input id="en-${p.id}" value="${esc(p.name)}">
+ <label>价格（元）</label><input id="epr-${p.id}" type=number step=0.01 value="${(p.price_cents/100).toFixed(2)}">
+ <label>库存</label><input id="est-${p.id}" type=number value="${p.stock}">
+ <label>商品描述</label><textarea id="ed-${p.id}">${esc(p.description||'')}</textarea>
+ <label>替换图片（不选则保留原图，选了就按图片1、图片2…替换全部）</label><input id="eimgs-${p.id}" type=file accept='image/*' multiple>
+ <button onclick="editProd(${p.id})">保存修改</button>
+ <button onclick="document.getElementById('edit-${p.id}').style.display='none'">取消</button></div></div>`).join('')||'暂无商品'}</div>
  <div class=card><h3>订单（买家邮箱 / 卡密）</h3><table><tr><th>订单号</th><th>商品/金额</th><th>买家邮箱</th><th>状态/卡密</th><th>操作</th></tr>
  ${ords.map(o=>`<tr><td>${esc(o.order_no)}</td><td>${esc(o.product_name)} ¥${(o.price_cents/100).toFixed(2)}</td>
  <td>${esc(o.email)} <button onclick="navigator.clipboard.writeText('${esc(o.email)}')">复制</button></td>
@@ -213,6 +221,12 @@ async function addProd(){let f=new FormData();f.append('name',document.getElemen
  let r=await (await fetch('/api/admin/products',{method:'POST',body:f})).json();
  if(r.ok)load();else alert(r.error||'上架失败')}
 async function delProd(id){if(!confirm('确定删除该商品吗？'))return;await api('/api/admin/products/'+id,'DELETE');load()}
+async function editProd(id){let f=new FormData();f.append('name',document.getElementById('en-'+id).value);
+ f.append('price',document.getElementById('epr-'+id).value);f.append('stock',document.getElementById('est-'+id).value);
+ f.append('description',document.getElementById('ed-'+id).value);
+ for(let x of document.getElementById('eimgs-'+id).files)f.append('images',x);
+ let r=await (await fetch('/api/admin/products/'+id+'/edit',{method:'POST',body:f})).json();
+ if(r.ok){alert('已保存');load()}else alert(r.error||'修改失败')}
 async function importCodes(){let r=await api('/api/admin/codes','POST',{product_id:+document.getElementById('cp').value,codes:document.getElementById('codes').value});
  alert(r.ok?('导入 '+r.count+' 张'):(r.error||'失败'));if(r.ok)load()}
 async function markSent(id){let r=await api('/api/admin/orders/'+id+'/sent','POST',{});if(r.ok)load();else alert(r.error||'失败')}
@@ -406,6 +420,29 @@ class H(BaseHTTPRequestHandler):
             with LOCK:
                 c = db(); c.execute("INSERT INTO products(name,price_cents,stock,description,images,created_at) VALUES(?,?,?,?,?,?)",
                                     (vals["name"], price, stock, vals.get("description", ""), json.dumps(imgs, ensure_ascii=False), int(time.time())))
+                c.commit(); c.close()
+            return self.send_json({"ok": True})
+        m = re.match(r"^/api/admin/products/(\d+)/edit$", u.path)
+        if m:
+            pid = int(m.group(1))
+            ct = self.headers.get("Content-Type", "")
+            if "multipart/form-data" not in ct: return self.send_json({"ok": False, "error": "需要表单上传"}, 400)
+            bnd = ct.split("boundary=")[1].encode()
+            vals = {}; imgs = []
+            for name, fn, body in parse_multipart(self, bnd):
+                if name == "images" and fn:
+                    u2 = save_upload(body, fn)
+                    if u2: imgs.append(u2)
+                elif not fn: vals[name] = body.decode()
+            try: price = int(round(float(vals.get("price", 0)) * 100)); stock = int(vals.get("stock", 0))
+            except ValueError: return self.send_json({"ok": False, "error": "价格或库存格式不对"}, 400)
+            if not vals.get("name"): return self.send_json({"ok": False, "error": "请填商品名"}, 400)
+            with LOCK:
+                c = db(); row = c.execute("SELECT images FROM products WHERE id=?", (pid,)).fetchone()
+                if not row: c.close(); return self.send_json({"ok": False, "error": "商品不存在"}, 404)
+                new_images = json.dumps(imgs, ensure_ascii=False) if imgs else row["images"]
+                c.execute("UPDATE products SET name=?, price_cents=?, stock=?, description=?, images=? WHERE id=?",
+                          (vals["name"], price, stock, vals.get("description", ""), new_images, pid))
                 c.commit(); c.close()
             return self.send_json({"ok": True})
         m = re.match(r"^/api/admin/orders/(\d+)/sent$", u.path)
