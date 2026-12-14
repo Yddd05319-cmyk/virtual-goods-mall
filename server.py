@@ -214,27 +214,49 @@ async function load(){let me=await api('/api/admin/me');let a=document.getElemen
 async function login(){let pw=document.getElementById('pw').value;let r=await api('/api/admin/login','POST',{password:pw,setup:!!window._setup});
  if(r.ok)load();else alert(r.error||'登录失败')}
 async function logout(){await api('/api/admin/logout','POST',{});load()}
-async function addProd(){let f=new FormData();f.append('name',document.getElementById('n').value);
+async function compressImage(file,maxDim=1400,quality=0.85){
+ try{
+  let bmp;
+  if(window.createImageBitmap){bmp=await createImageBitmap(file)}
+  else{bmp=await new Promise((res,rej)=>{let img=new Image();img.onload=()=>res(img);img.onerror=rej;img.src=URL.createObjectURL(file)})}
+  let w=bmp.width,h=bmp.height;
+  if(!w||!h)throw new Error('bad image');
+  let scale=Math.min(1,maxDim/Math.max(w,h));
+  let canvas=document.createElement('canvas');
+  canvas.width=Math.round(w*scale);canvas.height=Math.round(h*scale);
+  canvas.getContext('2d').drawImage(bmp,0,0,canvas.width,canvas.height);
+  let blob=await new Promise(res=>canvas.toBlob(res,'image/jpeg',quality));
+  if(!blob)throw new Error('compress failed');
+  return new File([blob],'image.jpg',{type:'image/jpeg'});
+ }catch(e){
+  if(file.size<=5*1024*1024 && /\.(jpe?g|png|webp|gif)$/i.test(file.name))return file;
+  throw new Error('图片处理失败，请换一张 jpg/png 图片，或截图后再上传');
+ }
+}
+async function appendImages(form,inputId){
+ for(let x of document.getElementById(inputId).files){form.append('images',await compressImage(x))}
+}
+async function addProd(){try{let f=new FormData();f.append('name',document.getElementById('n').value);
  f.append('price',document.getElementById('pr').value);f.append('stock',document.getElementById('st').value);
  f.append('description',document.getElementById('d').value);
- for(let x of document.getElementById('imgs').files)f.append('images',x);
+ await appendImages(f,'imgs');
  let r=await (await fetch('/api/admin/products',{method:'POST',body:f})).json();
- if(r.ok)load();else alert(r.error||'上架失败')}
+ if(r.ok)load();else alert(r.error||'上架失败')}catch(e){alert(e.message||'上架失败，请重试')}}
 async function delProd(id){if(!confirm('确定删除该商品吗？'))return;await api('/api/admin/products/'+id,'DELETE');load()}
-async function editProd(id){let f=new FormData();f.append('name',document.getElementById('en-'+id).value);
+async function editProd(id){try{let f=new FormData();f.append('name',document.getElementById('en-'+id).value);
  f.append('price',document.getElementById('epr-'+id).value);f.append('stock',document.getElementById('est-'+id).value);
  f.append('description',document.getElementById('ed-'+id).value);
- for(let x of document.getElementById('eimgs-'+id).files)f.append('images',x);
+ await appendImages(f,'eimgs-'+id);
  let r=await (await fetch('/api/admin/products/'+id+'/edit',{method:'POST',body:f})).json();
- if(r.ok){alert('已保存');load()}else alert(r.error||'修改失败')}
+ if(r.ok){alert('已保存');load()}else alert(r.error||'修改失败')}catch(e){alert(e.message||'修改失败，请重试')}}
 async function importCodes(){let r=await api('/api/admin/codes','POST',{product_id:+document.getElementById('cp').value,codes:document.getElementById('codes').value});
  alert(r.ok?('导入 '+r.count+' 张'):(r.error||'失败'));if(r.ok)load()}
 async function markSent(id){let r=await api('/api/admin/orders/'+id+'/sent','POST',{});if(r.ok)load();else alert(r.error||'失败')}
-async function saveSettings(){let fd=new FormData();fd.append('shop_name',document.getElementById('shop').value);
+async function saveSettings(){try{let fd=new FormData();fd.append('shop_name',document.getElementById('shop').value);
  fd.append('notice',document.getElementById('notice').value);
- let q=document.getElementById('qr').files[0];if(q)fd.append('wechat_qr',q);
+ let q=document.getElementById('qr').files[0];if(q)fd.append('wechat_qr',await compressImage(q,1000,0.92));
  let r=await (await fetch('/api/admin/settings',{method:'POST',body:fd})).json();
- if(r.ok){alert('已保存');load()}else alert(r.error||'失败')}
+ if(r.ok){alert('已保存');load()}else alert(r.error||'失败')}catch(e){alert(e.message||'保存失败，请重试')}}
 async function changePw(){let r=await api('/api/admin/password','POST',{old:document.getElementById('opw').value,new:document.getElementById('npw').value});
  alert(r.ok?'密码已修改':(r.error||'失败'));if(r.ok)load()}
 load();
@@ -259,7 +281,7 @@ def parse_multipart(handler, boundary):
 def save_upload(body, filename):
     ext = os.path.splitext(filename or "")[1].lower()
     if ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"): return None
-    if len(body) > 5 * 1024 * 1024: return None
+    if len(body) > 8 * 1024 * 1024: return None
     name = secrets.token_hex(8) + ext
     with open(os.path.join(UPLOADS, name), "wb") as f: f.write(body)
     return "/uploads/" + name
