@@ -118,7 +118,7 @@ def storefront():
         cards = "<p class='muted'>店铺还在上架中，稍后再来看看。</p>"
     body = (f"<h1>{esc(shop)}</h1><p class='muted'>{esc(notice)}</p>"
             f"<div class='grid'>{cards}</div>"
-            f"<p><a href='/orders'>查我的订单</a> · <a href='/admin'>卖家管理</a></p>")
+            f"<p><a href='/orders'>查我的订单</a></p>")
     return page(shop, body)
 
 def product_page(pid):
