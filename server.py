@@ -4,11 +4,14 @@
 虚拟商品商城 · 服务器版（仅用 Python 标准库，无需安装任何依赖）
 功能：买家看商品/下单填邮箱/下单后跳微信收款码/凭订单号查单；
       卖家密码在服务端校验（PBKDF2 哈希存库），后台管理商品、图片、
-      卡密、订单、收款码、改密码；数据存服务端 SQLite，不在浏览器里。
+      卡密、订单、收款码、改密码。
+数据：设置了环境变量 DATABASE_URL（Neon Postgres 连接串）时，
+      商品/订单/卡密/图片/收款码都存 Neon，Render 休眠/重启/重新部署不丢；
+      没设置时存本地 SQLite（仅适合本地测试，免费档重启会清空）。
 运行：python3 server.py   （默认 0.0.0.0:8000，数据在 ./data/）
 首次使用：打开 /admin 按提示设置卖家密码（只在未设置时出现）。
 """
-import hashlib, hmac, json, mimetypes, os, re, secrets, sqlite3, threading, time
+import base64, hashlib, hmac, json, mimetypes, os, re, secrets, sqlite3, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, unquote
 
@@ -20,44 +23,144 @@ os.makedirs(UPLOADS, exist_ok=True)
 LOCK = threading.Lock()
 PORT = int(os.environ.get("PORT", os.environ.get("MALL_PORT", "8000")))
 
-def db():
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+USE_PG = bool(DATABASE_URL)
+_init_done = False
+
+def _neon_endpoint():
+    override = os.environ.get("NEON_SQL_ENDPOINT", "").strip()
+    if override: return override
+    host = urlparse(DATABASE_URL).hostname or ""
+    api_host = re.sub(r"^[^.]+\.", "api.", host, count=1)
+    return f"https://{api_host}/sql"
+
+def _pg_query(sql, params):
+    # 把 ? 占位符换成 Postgres 的 $1, $2, ...
+    n = [0]
+    def sub(m):
+        n[0] += 1
+        return f"${n[0]}"
+    pg_sql = re.sub(r"\?", sub, sql)
+    body = json.dumps({"query": pg_sql, "params": list(params)}).encode()
+    req = urllib.request.Request(_neon_endpoint(), data=body, method="POST", headers={
+        "Content-Type": "application/json",
+        "Neon-Connection-String": DATABASE_URL,
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "ignore")[:300]
+        raise RuntimeError(f"Neon 数据库请求失败（HTTP {e.code}）：{detail}")
+    except Exception as e:
+        raise RuntimeError(f"Neon 数据库连接失败：{e}")
+    if isinstance(data, dict) and data.get("message") and "rows" not in data:
+        raise RuntimeError(f"Neon 数据库错误：{data['message']}")
+    return data.get("rows", []) if isinstance(data, dict) else []
+
+def _sqlite():
     c = sqlite3.connect(DB, check_same_thread=False)
     c.row_factory = sqlite3.Row
     return c
 
-def init_db():
+def q(sql, params=()):
+    """查询，返回 dict 列表。"""
+    ensure_init()
+    if USE_PG:
+        return _pg_query(sql, params)
+    c = _sqlite()
+    try:
+        return [dict(r) for r in c.execute(sql, params).fetchall()]
+    finally:
+        c.close()
+
+def q1(sql, params=()):
+    rows = q(sql, params)
+    return rows[0] if rows else None
+
+def execute(sql, params=()):
+    ensure_init()
+    if USE_PG:
+        _pg_query(sql, params)
+        return
     with LOCK:
-        c = db()
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS products(
-          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+        c = _sqlite()
+        try:
+            c.execute(sql, params); c.commit()
+        finally:
+            c.close()
+
+def insert_id(sql, params=()):
+    """INSERT 并返回新行 id。"""
+    ensure_init()
+    if USE_PG:
+        rows = _pg_query(sql + " RETURNING id", params)
+        return rows[0]["id"] if rows else None
+    with LOCK:
+        c = _sqlite()
+        try:
+            cur = c.execute(sql, params); c.commit()
+            return cur.lastrowid
+        finally:
+            c.close()
+
+def ensure_init():
+    global _init_done
+    if _init_done: return
+    with LOCK:
+        if _init_done: return
+        _init_tables()
+        _init_done = True
+
+def _init_tables():
+    id_col = "SERIAL PRIMARY KEY" if USE_PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    stmts = [
+        f"""CREATE TABLE IF NOT EXISTS products(
+          id {id_col}, name TEXT NOT NULL,
           price_cents INTEGER NOT NULL DEFAULT 0, stock INTEGER NOT NULL DEFAULT 0,
           description TEXT DEFAULT '', images TEXT DEFAULT '[]',
-          created_at INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS codes(
-          id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER NOT NULL,
-          code TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, order_id INTEGER);
-        CREATE TABLE IF NOT EXISTS orders(
-          id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT UNIQUE NOT NULL,
+          created_at BIGINT NOT NULL)""",
+        f"""CREATE TABLE IF NOT EXISTS codes(
+          id {id_col}, product_id INTEGER NOT NULL,
+          code TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, order_id INTEGER)""",
+        f"""CREATE TABLE IF NOT EXISTS orders(
+          id {id_col}, order_no TEXT UNIQUE NOT NULL,
           product_id INTEGER NOT NULL, product_name TEXT NOT NULL,
           price_cents INTEGER NOT NULL, email TEXT NOT NULL,
           status TEXT NOT NULL DEFAULT '待付款', code TEXT DEFAULT '',
-          created_at INTEGER NOT NULL, sent_at INTEGER);
-        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
-        CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, expires INTEGER NOT NULL);
-        """)
-        c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('shop_name','虚拟商品商城')")
-        c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('notice','下单后请按订单金额扫码付款，付款后卖家会把卡密发到你的邮箱。')")
-        c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('wechat_qr','')")
-        c.commit(); c.close()
+          created_at BIGINT NOT NULL, sent_at BIGINT)""",
+        "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)",
+        "CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, expires BIGINT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS uploads(name TEXT PRIMARY KEY, content_type TEXT, data_b64 TEXT)",
+    ]
+    # 直接走底层，避免 ensure_init 递归
+    if USE_PG:
+        for s in stmts: _pg_query(s, ())
+        for k, v in [("shop_name", "虚拟商品商城"),
+                     ("notice", "下单后请按订单金额扫码付款，付款后卖家会把卡密发到你的邮箱。"),
+                     ("wechat_qr", "")]:
+            _pg_query("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO NOTHING", (k, v))
+    else:
+        c = _sqlite()
+        try:
+            for s in stmts: c.execute(s)
+            for k, v in [("shop_name", "虚拟商品商城"),
+                         ("notice", "下单后请按订单金额扫码付款，付款后卖家会把卡密发到你的邮箱。"),
+                         ("wechat_qr", "")]:
+                c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING", (k, v))
+            c.commit()
+        finally:
+            c.close()
+
+def init_db():
+    ensure_init()
 
 def get_setting(k, default=""):
-    c = db(); r = c.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone(); c.close()
-    return r["value"] if r else default
+    r = q1("SELECT value FROM settings WHERE key=?", (k,))
+    return r["value"] if r and r["value"] is not None else default
 
 def set_setting(k, v):
-    with LOCK:
-        c = db(); c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v)); c.commit(); c.close()
+    execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
 
 def hash_pw(pw, salt=None):
     salt = salt or secrets.token_hex(16)
@@ -90,22 +193,19 @@ def page(title, body):
 
 def new_session():
     tok = secrets.token_hex(24)
-    with LOCK:
-        c = db(); c.execute("INSERT INTO sessions VALUES(?,?)", (tok, int(time.time()) + 12*3600)); c.commit(); c.close()
+    execute("INSERT INTO sessions VALUES(?,?)", (tok, int(time.time()) + 12*3600))
     return tok
 
 def authed(handler):
     ck = handler.headers.get("Cookie", "")
     m = re.search(r"session=([0-9a-f]+)", ck)
     if not m: return False
-    c = db(); r = c.execute("SELECT 1 FROM sessions WHERE token=? AND expires>?", (m.group(1), int(time.time()))).fetchone(); c.close()
+    r = q1("SELECT 1 AS ok FROM sessions WHERE token=? AND expires>?", (m.group(1), int(time.time())))
     return bool(r)
 
 # ---------- 买家页面 ----------
 def storefront():
-    c = db()
-    rows = c.execute("SELECT * FROM products WHERE stock>=0 ORDER BY id DESC").fetchall()
-    c.close()
+    rows = q("SELECT * FROM products WHERE stock>=0 ORDER BY id DESC")
     shop = get_setting("shop_name"); notice = get_setting("notice")
     cards = ""
     for p in rows:
@@ -122,7 +222,7 @@ def storefront():
     return page(shop, body)
 
 def product_page(pid):
-    c = db(); p = c.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone(); c.close()
+    p = q1("SELECT * FROM products WHERE id=?", (pid,))
     if not p: return page("商品不存在", "<p>商品不存在或已下架。</p><p><a href='/'>回首页</a></p>")
     imgs = json.loads(p["images"] or "[]")
     gallery = "".join(f"<img src='{esc(u)}' style='margin-bottom:8px'>" for u in imgs) or "<p class='muted'>暂无图片</p>"
@@ -136,7 +236,7 @@ def product_page(pid):
     return page(p["name"], body)
 
 def pay_page(order_no):
-    c = db(); o = c.execute("SELECT * FROM orders WHERE order_no=?", (order_no,)).fetchone(); c.close()
+    o = q1("SELECT * FROM orders WHERE order_no=?", (order_no,))
     if not o: return page("订单不存在", "<p>订单不存在。</p><p><a href='/'>回首页</a></p>")
     qr = get_setting("wechat_qr")
     qr_html = f"<img src='{esc(qr)}' style='max-width:260px'>" if qr else "<p class='muted'>卖家尚未上传微信收款码，请联系卖家。</p>"
@@ -151,7 +251,7 @@ def pay_page(order_no):
 def orders_page(email):
     rows = []
     if email:
-        c = db(); rows = c.execute("SELECT * FROM orders WHERE email=? ORDER BY id DESC", (email,)).fetchall(); c.close()
+        rows = q("SELECT * FROM orders WHERE email=? ORDER BY id DESC", (email,))
     items = ""
     for o in rows:
         sent = f"已发卡密（{time.strftime('%m-%d %H:%M', time.localtime(o['sent_at']))}）" if o["sent_at"] else "待卖家发卡密到邮箱"
@@ -182,7 +282,7 @@ async function load(){let me=await api('/api/admin/me');let a=document.getElemen
   if(me.need_setup)window._setup=true;return}
  S=me;let prods=await api('/api/admin/products');let ords=await api('/api/admin/orders');
  a.innerHTML=`<p>店铺：${esc(me.shop)} · <button onclick="logout()">退出登录</button></p>
- <div class=card><h3>备份</h3><p class=muted>Render 免费档没有持久磁盘，休眠/重启/重新部署会清空商品、订单和卡密。每次上架或导入卡密后点一次下载，文件保存在你自己手机/电脑上；图片和收款码文件不在备份里，原图请另外留存。</p> <a href='/api/admin/export'><button type=button>下载备份（商品 / 卡密 / 订单 JSON）</button></a></div>
+ <div class=card><h3>备份</h3><p class=muted>数据存在 Neon 数据库里，Render 休眠/重启不会丢。备份还是建议定期下载一份存自己手机/电脑上，里面有商品、卡密、订单和图片。</p> <a href='/api/admin/export'><button type=button>下载备份（商品 / 卡密 / 订单 JSON）</button></a></div>
  <div class=card><h3>上架商品</h3><input id=n placeholder=商品名><input id=pr placeholder='价格（元，如 25）' type=number step=0.01>
  <input id=st placeholder='库存' type=number value=100><textarea id=d placeholder=商品描述></textarea>
  <input id=imgs type=file accept='image/*' multiple><p class=muted>图片按选择顺序为图片1、图片2……第一张是主图。先选图，再点上架。</p>
@@ -283,7 +383,9 @@ def save_upload(body, filename):
     if ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"): return None
     if len(body) > 8 * 1024 * 1024: return None
     name = secrets.token_hex(8) + ext
-    with open(os.path.join(UPLOADS, name), "wb") as f: f.write(body)
+    mt, _ = mimetypes.guess_type(name)
+    execute("INSERT INTO uploads(name,content_type,data_b64) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET content_type=excluded.content_type, data_b64=excluded.data_b64",
+            (name, mt or "application/octet-stream", base64.b64encode(body).decode()))
     return "/uploads/" + name
 
 class H(BaseHTTPRequestHandler):
@@ -313,16 +415,38 @@ class H(BaseHTTPRequestHandler):
         return {k: v[0] for k, v in parse_qs(raw.decode()).items()}
 
     def do_GET(self):
-        u = urlparse(self.path); q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        try: self._do_get()
+        except Exception as e: self._db_error(e)
+    def do_POST(self):
+        try: self._do_post()
+        except Exception as e: self._db_error(e)
+    def do_DELETE(self):
+        try: self._do_delete()
+        except Exception as e: self._db_error(e)
+    def _db_error(self, e):
+        print("请求处理失败：", e, flush=True)
+        try:
+            self.send_json({"ok": False, "error": "服务器或数据库出错，请稍后重试；卖家请检查 Render 环境变量 DATABASE_URL 是否填对"}, 500)
+        except Exception:
+            pass
+    def _do_get(self):
+        u = urlparse(self.path); qs = {k: v[0] for k, v in parse_qs(u.query).items()}
         if u.path == "/": return self.send_html(storefront())
-        if u.path == "/product": return self.send_html(product_page(int(q.get("id", 0) or 0)))
-        if u.path == "/pay": return self.send_html(pay_page(q.get("order", "")))
-        if u.path == "/orders": return self.send_html(orders_page(q.get("email", "")))
+        if u.path == "/product": return self.send_html(product_page(int(qs.get("id", 0) or 0)))
+        if u.path == "/pay": return self.send_html(pay_page(qs.get("order", "")))
+        if u.path == "/orders": return self.send_html(orders_page(qs.get("email", "")))
         if u.path == "/admin":
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
             b = ADMIN_HTML.encode(); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
         if u.path.startswith("/uploads/"):
             name = os.path.basename(unquote(u.path))
+            row = q1("SELECT content_type, data_b64 FROM uploads WHERE name=?", (name,))
+            if row:
+                data = base64.b64decode(row["data_b64"])
+                self.send_response(200); self.send_header("Content-Type", row["content_type"] or "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers(); self.wfile.write(data); return
             p = os.path.join(UPLOADS, name)
             if os.path.isfile(p):
                 mt, _ = mimetypes.guess_type(p)
@@ -337,26 +461,25 @@ class H(BaseHTTPRequestHandler):
                                    "notice": get_setting("notice"), "wechat_qr": get_setting("wechat_qr")})
         if u.path == "/api/admin/export":
             if not authed(self): return self.send_json({"ok": False, "error": "请先登录卖家后台"}, 401)
-            c = db()
             data = {"exported_at": int(time.time()),
-                    "products": [dict(r) for r in c.execute("SELECT * FROM products ORDER BY id")],
-                    "codes": [dict(r) for r in c.execute("SELECT * FROM codes ORDER BY id")],
-                    "orders": [dict(r) for r in c.execute("SELECT * FROM orders ORDER BY id")],
-                    "settings": {r["key"]: r["value"] for r in c.execute("SELECT key, value FROM settings WHERE key != 'seller_pw'")}}
-            c.close()
+                    "products": q("SELECT * FROM products ORDER BY id"),
+                    "codes": q("SELECT * FROM codes ORDER BY id"),
+                    "orders": q("SELECT * FROM orders ORDER BY id"),
+                    "uploads": q("SELECT name, content_type, data_b64 FROM uploads ORDER BY name"),
+                    "settings": {r["key"]: r["value"] for r in q("SELECT key, value FROM settings WHERE key != 'seller_pw'")}}
             b = json.dumps(data, ensure_ascii=False, indent=2).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Disposition", "attachment; filename=mall-backup.json")
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
         if u.path == "/api/admin/products" and authed(self):
-            c = db(); rows = [dict(r) for r in c.execute("SELECT * FROM products ORDER BY id DESC")]; c.close()
+            rows = q("SELECT * FROM products ORDER BY id DESC")
             return self.send_json(rows)
         if u.path == "/api/admin/orders" and authed(self):
-            c = db(); rows = [dict(r) for r in c.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 200")]; c.close()
+            rows = q("SELECT * FROM orders ORDER BY id DESC LIMIT 200")
             return self.send_json(rows)
         self.send_json({"error": "not found"}, 404)
 
-    def do_POST(self):
+    def _do_post(self):
         u = urlparse(self.path)
         if u.path == "/api/order":
             d = self.read_json_or_form()
@@ -365,27 +488,23 @@ class H(BaseHTTPRequestHandler):
             try: pid = int(d.get("product_id") or 0)
             except ValueError: return self.send_html(page("商品不存在", "<p>商品不存在。</p>"), 400)
             with LOCK:
-                c = db(); p = c.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
-                if not p: c.close(); return self.send_html(page("商品不存在", "<p>商品不存在。</p>"), 400)
-                if p["stock"] <= 0: c.close(); return self.send_html(page("库存不足", "<p>该商品库存不足，请联系卖家。</p>"), 400)
+                p = q1("SELECT * FROM products WHERE id=?", (pid,))
+                if not p: return self.send_html(page("商品不存在", "<p>商品不存在。</p>"), 400)
+                if p["stock"] <= 0: return self.send_html(page("库存不足", "<p>该商品库存不足，请联系卖家。</p>"), 400)
                 ono = time.strftime("%Y%m%d%H%M%S") + secrets.token_hex(3)
-                code_row = c.execute("SELECT * FROM codes WHERE product_id=? AND used=0 LIMIT 1", (pid,)).fetchone()
+                code_row = q1("SELECT * FROM codes WHERE product_id=? AND used=0 ORDER BY id LIMIT 1", (pid,))
                 code = code_row["code"] if code_row else ""
-                cur = c.execute("INSERT INTO orders(order_no,product_id,product_name,price_cents,email,status,code,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                oid = insert_id("INSERT INTO orders(order_no,product_id,product_name,price_cents,email,status,code,created_at) VALUES(?,?,?,?,?,?,?,?)",
                                 (ono, pid, p["name"], p["price_cents"], email, "待付款", code, int(time.time())))
-                oid = cur.lastrowid
-                if code_row: c.execute("UPDATE codes SET used=1, order_id=? WHERE id=?", (oid, code_row["id"]))
-                c.execute("UPDATE products SET stock=stock-1 WHERE id=?", (pid,))
-                c.commit(); c.close()
+                if code_row: execute("UPDATE codes SET used=1, order_id=? WHERE id=?", (oid, code_row["id"]))
+                execute("UPDATE products SET stock=stock-1 WHERE id=?", (pid,))
             return self.redirect("/pay?order=" + ono)
         if u.path == "/api/paid":
             d = self.read_json_or_form()
             email = ""
-            with LOCK:
-                c = db()
-                r = c.execute("SELECT email FROM orders WHERE order_no=?", (d.get("order_no", ""),)).fetchone()
-                if r: email = r["email"]
-                c.execute("UPDATE orders SET status='已付款，待发卡密' WHERE order_no=?", (d.get("order_no", ""),)); c.commit(); c.close()
+            r = q1("SELECT email FROM orders WHERE order_no=?", (d.get("order_no", ""),))
+            if r: email = r["email"]
+            execute("UPDATE orders SET status='已付款，待发卡密' WHERE order_no=?", (d.get("order_no", ""),))
             return self.redirect("/orders?email=" + email)
         if u.path == "/api/admin/login":
             d = self.read_json_or_form(); pw = d.get("password") or ""
@@ -403,8 +522,8 @@ class H(BaseHTTPRequestHandler):
             d = self.read_json_or_form()
             lines = [x.strip() for x in str(d.get("codes", "")).splitlines() if x.strip()]
             if not lines: return self.send_json({"ok": False, "error": "没有可导入的卡密"}, 400)
-            with LOCK:
-                c = db(); c.executemany("INSERT INTO codes(product_id,code) VALUES(?,?)", [(int(d["product_id"]), x) for x in lines]); c.commit(); c.close()
+            for x in lines:
+                execute("INSERT INTO codes(product_id,code) VALUES(?,?)", (int(d["product_id"]), x))
             return self.send_json({"ok": True, "count": len(lines)})
         if u.path == "/api/admin/password":
             d = self.read_json_or_form()
@@ -439,10 +558,8 @@ class H(BaseHTTPRequestHandler):
             try: price = int(round(float(vals.get("price", 0)) * 100)); stock = int(vals.get("stock", 0))
             except ValueError: return self.send_json({"ok": False, "error": "价格或库存格式不对"}, 400)
             if not vals.get("name"): return self.send_json({"ok": False, "error": "请填商品名"}, 400)
-            with LOCK:
-                c = db(); c.execute("INSERT INTO products(name,price_cents,stock,description,images,created_at) VALUES(?,?,?,?,?,?)",
-                                    (vals["name"], price, stock, vals.get("description", ""), json.dumps(imgs, ensure_ascii=False), int(time.time())))
-                c.commit(); c.close()
+            insert_id("INSERT INTO products(name,price_cents,stock,description,images,created_at) VALUES(?,?,?,?,?,?)",
+                      (vals["name"], price, stock, vals.get("description", ""), json.dumps(imgs, ensure_ascii=False), int(time.time())))
             return self.send_json({"ok": True})
         m = re.match(r"^/api/admin/products/(\d+)/edit$", u.path)
         if m:
@@ -459,32 +576,31 @@ class H(BaseHTTPRequestHandler):
             try: price = int(round(float(vals.get("price", 0)) * 100)); stock = int(vals.get("stock", 0))
             except ValueError: return self.send_json({"ok": False, "error": "价格或库存格式不对"}, 400)
             if not vals.get("name"): return self.send_json({"ok": False, "error": "请填商品名"}, 400)
-            with LOCK:
-                c = db(); row = c.execute("SELECT images FROM products WHERE id=?", (pid,)).fetchone()
-                if not row: c.close(); return self.send_json({"ok": False, "error": "商品不存在"}, 404)
-                new_images = json.dumps(imgs, ensure_ascii=False) if imgs else row["images"]
-                c.execute("UPDATE products SET name=?, price_cents=?, stock=?, description=?, images=? WHERE id=?",
-                          (vals["name"], price, stock, vals.get("description", ""), new_images, pid))
-                c.commit(); c.close()
+            row = q1("SELECT images FROM products WHERE id=?", (pid,))
+            if not row: return self.send_json({"ok": False, "error": "商品不存在"}, 404)
+            new_images = json.dumps(imgs, ensure_ascii=False) if imgs else row["images"]
+            execute("UPDATE products SET name=?, price_cents=?, stock=?, description=?, images=? WHERE id=?",
+                    (vals["name"], price, stock, vals.get("description", ""), new_images, pid))
             return self.send_json({"ok": True})
         m = re.match(r"^/api/admin/orders/(\d+)/sent$", u.path)
         if m:
-            with LOCK:
-                c = db(); c.execute("UPDATE orders SET status='已发卡密', sent_at=? WHERE id=?", (int(time.time()), int(m.group(1)))); c.commit(); c.close()
+            execute("UPDATE orders SET status='已发卡密', sent_at=? WHERE id=?", (int(time.time()), int(m.group(1))))
             return self.send_json({"ok": True})
         self.send_json({"error": "not found"}, 404)
 
-    def do_DELETE(self):
+    def _do_delete(self):
         if not authed(self): return self.send_json({"ok": False, "error": "请先登录"}, 401)
         m = re.match(r"^/api/admin/products/(\d+)$", urlparse(self.path).path)
         if m:
-            with LOCK:
-                c = db(); c.execute("DELETE FROM products WHERE id=?", (int(m.group(1)),)); c.commit(); c.close()
+            execute("DELETE FROM products WHERE id=?", (int(m.group(1)),))
             return self.send_json({"ok": True})
         self.send_json({"error": "not found"}, 404)
 
 if __name__ == "__main__":
-    init_db()
+    try:
+        init_db()
+        print("数据库：", "Neon Postgres（DATABASE_URL）" if USE_PG else f"本地 SQLite（{DB}）")
+    except Exception as e:
+        print("数据库初始化失败，服务仍启动，修好 DATABASE_URL 后刷新即可：", e)
     print(f"虚拟商品商城已启动：http://0.0.0.0:{PORT}/  管理后台：http://0.0.0.0:{PORT}/admin")
-    print("数据目录：", DATA)
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()

@@ -3,8 +3,10 @@ services:
     name: virtual-goods-mall
     env: python
     plan: free
-    buildCommand: ""
+    buildCommand: "echo ok"
     startCommand: python3 server.py
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.0
+      - key: DATABASE_URL
+        sync: false
