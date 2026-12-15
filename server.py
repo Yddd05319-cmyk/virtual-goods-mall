@@ -254,9 +254,9 @@ def orders_page(email):
         rows = q("SELECT * FROM orders WHERE email=? ORDER BY id DESC", (email,))
     items = ""
     for o in rows:
-        sent = f"已发卡密（{time.strftime('%m-%d %H:%M', time.localtime(o['sent_at']))}）" if o["sent_at"] else "待卖家发卡密到邮箱"
+        sent = f"已发卡密（{time.strftime('%m-%d %H:%M', time.localtime(int(o['sent_at'])))}）" if o["sent_at"] else "待卖家发卡密到邮箱"
         items += (f"<div class='card'><p>订单号：{esc(o['order_no'])}</p><p>{esc(o['product_name'])} · {money(o['price_cents'])}</p>"
-                  f"<p>状态：{esc(o['status'])} · {sent}</p><p class='muted'>下单时间 {time.strftime('%Y-%m-%d %H:%M', time.localtime(o['created_at']))}</p></div>")
+                  f"<p>状态：{esc(o['status'])} · {sent}</p><p class='muted'>下单时间 {time.strftime('%Y-%m-%d %H:%M', time.localtime(int(o['created_at'])))}</p></div>")
     no_orders = "<p class='muted'>没有找到订单，请确认邮箱是否填错。</p>" if email else ""
     body = (f"<h1>查订单</h1><form method='get' action='/orders'><input name='email' type='email' required value='{esc(email)}' placeholder='下单时填的邮箱'>"
             f"<button class='btn' type='submit'>查询</button></form>{items or no_orders}"
